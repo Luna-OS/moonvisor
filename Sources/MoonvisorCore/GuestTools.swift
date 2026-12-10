@@ -11,7 +11,7 @@ import Foundation
 ///                `xfer-begin <id> drop|clip`, `xfer-dir <id> <pfad>`, `xfer-file <id> <pfad> <größe>`,
 ///                `xfer-data <id> <daten>`, `xfer-end <id>`
 public enum GuestTools {
-    public static let version = 8
+    public static let version = 9
     public static let portName = "io.moonvisor.agent"
     public static let volumeName = "MOONTOOLS"
 
@@ -37,6 +37,8 @@ public enum GuestTools {
 
     /// Ab dieser CD-Version liegt `moontools.cmd` darauf, das „Moonvisor Tools installieren“ in der App braucht.
     public static let firstDiscWithLauncher = 7
+    /// Ab dieser CD-Version aktualisiert `setup-directx.ps1` einen laufenden Triton-Treiber.
+    public static let firstDiscWithDriverUpdate = 9
 
     static func windowsText(_ text: String) -> Data {
         // PowerShell 5 liest Skripte ohne BOM als ANSI; mit BOM bleiben Umlaute korrekt.
@@ -170,15 +172,51 @@ public enum GuestTools {
     /// Richtet den DirectX-Treiber Triton (viogpu3d) ein. Der einfache Treiber viogpudo lässt sich im laufenden
     /// Betrieb nicht entladen: Phase 1 schaltet ihn ab und startet neu, Phase 2 (beim Start als SYSTEM) entfernt
     /// ihn und installiert Triton. Danach startet Windows noch einmal neu.
+    /// Läuft Triton schon, aktualisiert Phase 1 ihn, wenn die DirectX-CD eine neuere Version mitbringt (neue Engine).
     static let directXSetupScript = #"""
-    # Moonvisor: DirectX-Treiber (Triton) einrichten
+    # Moonvisor: DirectX-Treiber (Triton) einrichten oder aktualisieren
     param([int]$Phase = 1)
     $ErrorActionPreference = 'Continue'
     $base = Join-Path $env:ProgramData 'Moonvisor\DirectX'
     New-Item -ItemType Directory -Force -Path $base | Out-Null
-    Start-Transcript -Path (Join-Path $env:ProgramData 'Moonvisor\directx-setup.log') -Append | Out-Null
     $taskName = 'Moonvisor DirectX'
     $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\VioGpuDod'
+    $checkedFile = Join-Path $base 'checked.txt'
+
+    function Find-TritonSource {
+        $found = $null
+        foreach ($root in (Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Root })) {
+            $dir = Join-Path $root 'Drivers\viogpu3d\w11\ARM64'
+            if (Test-Path (Join-Path $dir 'viogpu3d.inf')) { $found = $dir }
+        }
+        return $found
+    }
+
+    # Treiberversion aus der Zeile „DriverVer = Datum,Version“ der INF-Datei.
+    function Get-InfVersion([string]$inf) {
+        try {
+            $match = Select-String -Path $inf -Pattern '^\s*DriverVer\s*=\s*[^,]*,\s*([0-9.]+)' | Select-Object -First 1
+            if ($match) { return [version]$match.Matches[0].Groups[1].Value }
+        } catch { }
+        return $null
+    }
+
+    $source = $null
+    $running = $false
+    $offered = $null
+    if ($Phase -eq 1) {
+        Add-Type -AssemblyName System.ServiceProcess
+        $running = [bool]([System.ServiceProcess.ServiceController]::GetDevices() | Where-Object { $_.ServiceName -eq 'VioGpu3D' -and $_.Status -eq 'Running' })
+        $source = Find-TritonSource
+        if ($running) {
+            # Moonvisor fragt bei jedem Start nach. Ist diese CD schon geprüft, sofort und ohne Protokoll enden.
+            if ($source) { $offered = Get-InfVersion (Join-Path $source 'viogpu3d.inf') }
+            if (-not $offered) { exit 0 }
+            if ((Test-Path $checkedFile) -and ((Get-Content $checkedFile -TotalCount 1) -eq "$offered")) { exit 0 }
+        }
+    }
+
+    Start-Transcript -Path (Join-Path $env:ProgramData 'Moonvisor\directx-setup.log') -Append | Out-Null
 
     function Install-Triton {
         pnputil.exe /add-driver (Join-Path $base 'viogpu3d.inf') /install
@@ -192,15 +230,26 @@ public enum GuestTools {
     }
 
     if ($Phase -eq 1) {
-        Add-Type -AssemblyName System.ServiceProcess
-        $running = [System.ServiceProcess.ServiceController]::GetDevices() | Where-Object { $_.ServiceName -eq 'VioGpu3D' -and $_.Status -eq 'Running' }
-        if ($running) { Write-Output 'Triton läuft bereits.'; Stop-Transcript | Out-Null; exit 0 }
-        # Treiber und Skript nach ProgramData kopieren: Phase 2 läuft ohne Benutzer beim Start.
-        $source = $null
-        foreach ($root in (Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Root })) {
-            $dir = Join-Path $root 'Drivers\viogpu3d\w11\ARM64'
-            if (Test-Path (Join-Path $dir 'viogpu3d.inf')) { $source = $dir }
+        if ($running) {
+            # Triton läuft schon. Bringt die DirectX-CD eine neuere Version mit, den Treiber darüber installieren;
+            # Windows tauscht ihn sofort aus (das Bild ist kurz schwarz) oder beim nächsten Neustart.
+            $installed = $null
+            try {
+                $installed = Get-WindowsDriver -Online | Where-Object { (Split-Path $_.OriginalFileName -Leaf) -eq 'viogpu3d.inf' } |
+                    ForEach-Object { [version]$_.Version } | Sort-Object -Descending | Select-Object -First 1
+            } catch { }
+            if (-not $installed -or $offered -gt $installed) {
+                Write-Output "Triton wird aktualisiert: $installed -> $offered"
+                Copy-Item -Force -Path (Join-Path $source '*') -Destination $base
+                Install-Triton
+            } else {
+                Write-Output "Triton $installed ist aktuell (CD: $offered)."
+            }
+            Set-Content -Path $checkedFile -Value "$offered"
+            Stop-Transcript | Out-Null
+            exit 0
         }
+        # Treiber und Skript nach ProgramData kopieren: Phase 2 läuft ohne Benutzer beim Start.
         if (-not $source) { Write-Output 'DirectX-Treiber-CD nicht gefunden.'; Stop-Transcript | Out-Null; exit 1 }
         Copy-Item -Force -Path (Join-Path $source '*') -Destination $base
         Copy-Item -Force -Path $PSCommandPath -Destination (Join-Path $base 'setup-directx.ps1')
@@ -641,7 +690,7 @@ public enum GuestTools {
     '@
 
     $name = 'io.moonvisor.agent'
-    $version = 8
+    $version = 9
     $clipLimit = 256MB
     function Connect-Host {
         while (-not [MoonAgent]::Open($name)) { Start-Sleep -Seconds 5 }

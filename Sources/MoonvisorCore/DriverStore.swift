@@ -23,15 +23,34 @@ public enum DriverStore {
         FileManager.default.fileExists(atPath: directXISOURL.path) ? directXISOURL : nil
     }
 
-    /// Lädt die DirectX-Treiber-CD, falls sie noch nicht im Cache liegt. `progress` meldet 0…1.
+    /// Für welche Engine die DirectX-CD im Cache geladen wurde.
+    static var directXStampURL: URL { cacheFolder.appendingPathComponent("directx-drivers.engine") }
+
+    /// Die DirectX-CD im Cache passt zur Engine. Mit jeder neuen Engine (neues Neptune auf dem Mac) lädt Moonvisor
+    /// den aktuellen Triton-Treiber neu; die Einrichtung in Windows aktualisiert ihn dann.
+    public static var directXISOIsCurrent: Bool {
+        cachedDirectXISO != nil
+            && (try? String(contentsOf: directXStampURL, encoding: .utf8)) == EngineStore.requiredVersion
+    }
+
+    /// Lädt die DirectX-Treiber-CD, falls sie fehlt oder zu einer älteren Engine gehört. `progress` meldet 0…1.
+    /// Klappt das Laden nicht, bleibt die bisherige CD in Gebrauch (beim nächsten Start neuer Versuch).
     public static func ensureDirectXISO(progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
-        if let cached = cachedDirectXISO { return cached }
+        if directXISOIsCurrent, let cached = cachedDirectXISO { return cached }
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         // Erst vollständig laden, dann umbenennen: ein abgebrochener Download zählt nicht als vorhanden.
         let partial = cacheFolder.appendingPathComponent("directx-drivers.iso.part")
-        _ = try await download(from: directXDriversURL, to: partial, label: "DirectX-Treiber", progress: progress)
+        do {
+            _ = try await download(from: directXDriversURL, to: partial, label: "DirectX-Treiber", progress: progress)
+        } catch {
+            try? FileManager.default.removeItem(at: partial)
+            if let cached = cachedDirectXISO { return cached }
+            throw error
+        }
+        // Laufende VMs behalten ihre geöffnete alte CD; die neue gilt ab dem nächsten Start.
         try? FileManager.default.removeItem(at: directXISOURL)
         try FileManager.default.moveItem(at: partial, to: directXISOURL)
+        try? EngineStore.requiredVersion.write(to: directXStampURL, atomically: true, encoding: .utf8)
         return directXISOURL
     }
 

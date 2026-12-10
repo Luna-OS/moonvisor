@@ -30,6 +30,8 @@ public struct Toolchain: Sendable {
     public var tpmHasPPI = true
     /// UTMs QEMU (die Moonvisor-Engine) kennt `virtio-ramfb`, Homebrew-QEMU nicht.
     public var hasVirtioRamfb = false
+    /// Die 3D-Grafik kennt `refresh_rate` (ab Engine 5, UTM 5.0.9): Windows bekommt dann die Bildwiederholrate des Macs.
+    public var gpuHasRefreshRate = false
 
     /// DirectX 11 über Neptune/DXMT ist nur mit der Moonvisor-Engine möglich.
     public var supportsDirectX: Bool {
@@ -119,20 +121,29 @@ public struct Toolchain: Sendable {
                          firmwareVarsTemplate: vars, dataDirectory: data, enginePrefix: s.isMoonvisorEngine ? s.prefix : nil,
                          tpmHasPPI: deviceHasProperty(qemu, device: "tpm-tis-device", property: "ppi"),
                          // Nur QEMU selbst weiß es: Auch Homebrew legt einen Ordner Frameworks an.
-                         hasVirtioRamfb: deviceExists(qemu, device: "virtio-ramfb"))
+                         hasVirtioRamfb: deviceExists(qemu, device: "virtio-ramfb"),
+                         gpuHasRefreshRate: s.isMoonvisorEngine && gpuKnowsRefreshRate(qemu))
+    }
+
+    /// Beide 3D-Geräte müssen `refresh_rate` kennen; eine unbekannte Option würde den Start der VM abbrechen.
+    static func gpuKnowsRefreshRate(_ qemu: URL) -> Bool {
+        ["virtio-ramfb-gl", "virtio-gpu-gl-pci"].allSatisfy {
+            deviceHasProperty(qemu, device: $0, property: "refresh_rate", ifUnknown: false)
+        }
     }
 
     private static let probeLock = NSLock()
     nonisolated(unsafe) private static var probeCache: [String: Bool] = [:]
 
     /// Fragt QEMU, ob ein Gerät eine Eigenschaft kennt (`-device <gerät>,help`). Das Ergebnis wird je QEMU zwischengespeichert.
-    static func deviceHasProperty(_ qemu: URL, device: String, property: String) -> Bool {
+    /// `ifUnknown`: Antwort, wenn QEMU sich nicht fragen lässt.
+    static func deviceHasProperty(_ qemu: URL, device: String, property: String, ifUnknown: Bool = true) -> Bool {
         let key = "\(qemu.path)|\(device)|\(property)"
         probeLock.lock()
         if let cached = probeCache[key] { probeLock.unlock(); return cached }
         probeLock.unlock()
         guard let result = try? ProcessRunner.run(qemu, ["-device", "\(device),help"]), result.status == 0 else {
-            return true
+            return ifUnknown
         }
         let found = result.output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix(property + "=") }
         probeLock.lock()

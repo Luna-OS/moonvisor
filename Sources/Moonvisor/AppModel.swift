@@ -20,6 +20,8 @@ final class VMEntry: Identifiable {
     var directXSetupRunning = false
     /// In dieser Sitzung schon automatisch versucht (danach nur noch über den Knopf).
     var directXSetupTried = false
+    /// In dieser Sitzung schon nach einem neueren Triton-Treiber auf der DirectX-CD sehen lassen.
+    @ObservationIgnored var directXUpdateChecked = false
     @ObservationIgnored var directXSetupStarted: Date?
     /// „Moonvisor Tools installieren“ wurde gestartet; Windows wartet auf die Bestätigung der Adminrechte.
     var toolsInstallRequested = false
@@ -268,6 +270,7 @@ final class AppModel {
                         entry.gpuDriver = nil
                         entry.directXSetupRunning = false
                         entry.directXSetupTried = false
+                        entry.directXUpdateChecked = false
                         entry.toolsInstallRequested = false
                     }
                     entry.loadThumbnail()
@@ -348,6 +351,13 @@ final class AppModel {
                 } else if argument == "viogpu3d" {
                     entry.directXSetupRunning = false
                     entry.directXAutoSetups = 0
+                    // Triton läuft. Nach einem Engine-Update liegt eine neuere Triton-CD bei: Das Einrichtungsskript
+                    // aktualisiert den Treiber dann. Es merkt sich die geprüfte CD und endet sonst sofort.
+                    if !entry.directXUpdateChecked, entry.canSetUpDirectX,
+                       (GuestTools.discVersion(of: entry.bundle) ?? 0) >= GuestTools.firstDiscWithDriverUpdate {
+                        entry.directXUpdateChecked = true
+                        entry.agent?.send("install-3d")
+                    }
                 }
             case "gpu-setup":
                 if argument == "missing-tools" {
@@ -459,15 +469,17 @@ final class AppModel {
         }
         entry.state = .starting
         entry.lastFailure = nil
+        // Takt des Bildschirms, auf dem Moonvisor gerade zu sehen ist (60 Hz, mit ProMotion 120 Hz).
+        let refreshRate = NSScreen.main?.maximumFramesPerSecond
         perform(entry, "Startet …") { bundle in
-            if entry.config.graphics == .directX && entry.config.guestOS == .windows11 && DriverStore.cachedDirectXISO == nil {
+            if entry.config.graphics == .directX && entry.config.guestOS == .windows11 && !DriverStore.directXISOIsCurrent {
                 try Self.loadDirectXDrivers(for: entry)
             }
             // Ältere Engine-Versionen erst wegräumen, wenn keine VM sie mehr benutzt.
             EngineStore.removeUnusedVersions()
             let toolchain = try Toolchain.locate(requireTPM: entry.config.tpmEnabled)
             do {
-                try VMRunner.start(bundle: bundle, toolchain: toolchain) { [weak self] status in
+                try VMRunner.start(bundle: bundle, toolchain: toolchain, refreshRate: refreshRate) { [weak self] status in
                     DispatchQueue.main.async { self?.vmExited(entry, status: status) }
                 }
             } catch {
@@ -491,7 +503,8 @@ final class AppModel {
         errorMessage = message
     }
 
-    /// Lädt die DirectX-Treiber-CD vor dem ersten Start im DirectX-Modus (läuft auf der Arbeits-Queue).
+    /// Lädt die DirectX-Treiber-CD vor dem ersten Start im DirectX-Modus und nach einem Engine-Update
+    /// (läuft auf der Arbeits-Queue).
     private static func loadDirectXDrivers(for entry: VMEntry) throws {
         let done = DispatchSemaphore(value: 0)
         final class Outcome: @unchecked Sendable { var error: Error? }
