@@ -1,6 +1,6 @@
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
-@@ -2549,6 +2549,302 @@
+@@ -2608,6 +2608,303 @@
      return true;
  }
  
@@ -11,9 +11,10 @@
 + * writeback. Pair accesses (LDP/STP), SIMD/FP accesses and writeback forms trap
 + * without it. They reach QEMU when the guest touches guest-physical memory
 + * that nothing backs, e.g. a virtio-gpu hostmem blob the 3D renderer could not
-+ * provide. Asserting there takes the whole VM down, so decode the common forms
-+ * and perform the access through the address space instead: reads of unbacked
-+ * memory return zeros, writes are dropped, MMIO works as usual.
++ * provide. An abort reported to the guest crashes the driver or the game, so
++ * decode the common forms and perform the access through the address space
++ * instead: reads of unbacked memory return zeros, writes are dropped, MMIO
++ * works as usual.
 + */
 +static bool moon_guest_access(CPUState *cpu, uint64_t va, uint8_t *buf,
 +                              int len, bool is_write)
@@ -303,23 +304,34 @@
  int hvf_vcpu_exec(CPUState *cpu)
  {
      ARMCPU *arm_cpu = ARM_CPU(cpu);
-@@ -2684,7 +2980,18 @@
-             break;
-         }
+@@ -2764,14 +3061,26 @@
  
--        assert(isv);
-+        if (!isv) {
-+            cpu_synchronize_state(cpu);
-+            if (!moon_emulate_no_isv(cpu)) {
-+                warn_report_once("HVF: skipped instruction at 0x%llx without "
-+                                 "syndrome accessing 0x%llx",
-+                                 (unsigned long long)env->pc,
-+                                 (unsigned long long)
-+                                 hvf_exit->exception.physical_address);
+         if (!isv) {
+             /*
+-             * Nothing is mapped there to retry on, and without a syndrome
+-             * (a store pair, SIMD or SVE access) the access cannot be
+-             * emulated.  Report a synchronous external abort to the guest,
+-             * as KVM does, instead of aborting QEMU.
++             * Nothing is mapped there to retry on.  Moonvisor decodes the
++             * common forms without a syndrome (pair, SIMD/FP and writeback
++             * loads and stores) and performs them through the address
++             * space, so MMIO keeps working and unbacked memory such as a
++             * missing virtio-gpu hostmem blob reads as zeros.  Only what it
++             * cannot decode is reported to the guest as a synchronous
++             * external abort, as KVM does, instead of aborting QEMU.
+              */
+             int same_el;
+ 
+             cpu_synchronize_state(cpu);
++            if (moon_emulate_no_isv(cpu)) {
++                advance_pc = true;
++                break;
 +            }
-+            advance_pc = true;
-+            break;
-+        }
- 
-         if (iswrite) {
-             val = hvf_get_reg(cpu, srt);
++            warn_report_once("HVF: data abort without syndrome at 0x%llx "
++                             "accessing 0x%llx, reported to the guest",
++                             (unsigned long long)env->pc,
++                             (unsigned long long)
++                             hvf_exit->exception.physical_address);
+             same_el = arm_current_el(env) == 1;
+             env->exception.vaddress = hvf_exit->exception.virtual_address;
+             hvf_raise_exception(cpu, EXCP_DATA_ABORT,
