@@ -52,6 +52,8 @@ public struct QEMUCommand: Sendable {
     public var extraDiscs: [URL] = []
     /// Schnappschuss, der beim Start geladen wird (`-loadvm`).
     public var loadSnapshot: String?
+    /// Bildwiederholrate des Mac-Bildschirms in Hz. Im DirectX-Modus meldet die virtuelle Grafikkarte sie an Windows.
+    public var refreshRate: Int?
 
     public init(config: VMConfig, bundle: VMBundle, toolchain: Toolchain, sockets: RuntimeSockets, extraDiscs: [URL] = []) {
         self.config = config
@@ -130,7 +132,9 @@ public struct QEMUCommand: Sendable {
         case .virtioGPUGL, .virtioRamfbGL:
             // Neptune transportiert Direct3D-Aufrufe des Triton-Treibers zum Mac; blob/hostmem für geteilte Texturen.
             let device = display == .virtioRamfbGL ? "virtio-ramfb-gl" : "virtio-gpu-gl-pci"
-            a += ["-device", "\(device),hostmem=\(Self.gpuHostMemoryMB)M,blob=true,neptune=true"]
+            var options = "\(device),hostmem=\(Self.gpuHostMemoryMB)M,blob=true,neptune=true"
+            if let hz = guestRefreshRate { options += ",refresh_rate=\(hz * 1000)" }
+            a += ["-device", options]
         }
 
         a += ["-device", "qemu-xhci,id=xhci"]
@@ -201,6 +205,14 @@ public struct QEMUCommand: Sendable {
             a += ["-loadvm", loadSnapshot]
         }
         return a
+    }
+
+    /// Bildwiederholrate für Windows in Hz, falls die Engine sie weitergeben kann (Angabe an QEMU in mHz).
+    /// Ohne sie meldet QEMU 75 Hz. Auf einem 60-Hz-Bildschirm fällt dann jedes fünfte Bild aus dem Takt des Macs:
+    /// Spiele ruckeln, auch wenn sie genug Bilder schaffen.
+    public var guestRefreshRate: Int? {
+        guard display.usesGL, toolchain.gpuHasRefreshRate, let refreshRate, (24...240).contains(refreshRate) else { return nil }
+        return refreshRate
     }
 
     /// Laufwerk des Installationsmediums: Es wird als erste CD angelegt.

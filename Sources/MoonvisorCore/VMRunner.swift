@@ -106,10 +106,12 @@ public enum VMRunner {
 
     /// Startet die VM. Die Prozesse laufen unabhängig vom Aufrufer weiter (wie bei Parallels' VM-Prozess),
     /// `onExit` wird aufgerufen, wenn QEMU endet, sofern der Aufrufer dann noch lebt.
+    /// `refreshRate`: Bildwiederholrate des Bildschirms, auf dem die VM zu sehen ist (Hz); sonst die des Hauptbildschirms.
     @discardableResult
     public static func start(
         bundle: VMBundle,
         toolchain: Toolchain,
+        refreshRate: Int? = nil,
         onExit: (@Sendable (Int32) -> Void)? = nil
     ) throws -> RuntimeInfo {
         if runtime(of: bundle) != nil { throw MoonError.alreadyRunning }
@@ -150,6 +152,7 @@ public enum VMRunner {
             extraDiscs.append(directX)
         }
         var command = QEMUCommand(config: config, bundle: bundle, toolchain: toolchain, sockets: sockets, extraDiscs: extraDiscs)
+        command.refreshRate = refreshRate ?? HostDisplay.refreshRate
         // Ein Schnappschuss mit Arbeitsspeicher wird beim Start geladen. Das Laden in eine laufende VM
         // (loadvm) bringt QEMU 11 mit HVF zum Absturz, ein frischer Start mit -loadvm dagegen nicht.
         let confirmCDBoot = Installation.shouldConfirmCDBoot(bundle: bundle, config: config)
@@ -214,6 +217,9 @@ public enum VMRunner {
 
         StartLog.begin(bundle)
         StartLog.write(bundle, "Limit für offene Dateien: \(fileLimit)")
+        if let hz = command.guestRefreshRate {
+            StartLog.write(bundle, "Bildwiederholrate für Windows: \(hz) Hz")
+        }
         if confirmCDBoot {
             confirmCDBootPrompt(bundle: bundle, sockets: sockets)
         }

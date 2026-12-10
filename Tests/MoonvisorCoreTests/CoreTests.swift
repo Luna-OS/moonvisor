@@ -391,6 +391,54 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(command(config).arguments.contains("-spice"))
     }
 
+    func testDirectXTellsWindowsTheRefreshRateOfTheMac() throws {
+        let fm = FileManager.default
+        let engine = fm.temporaryDirectory.appendingPathComponent("engine-\(UUID())")
+        try fm.createDirectory(at: engine.appendingPathComponent("Frameworks/dxmt-native.framework"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: engine.appendingPathComponent("libexec"), withIntermediateDirectories: true)
+        fm.createFile(atPath: engine.appendingPathComponent("libexec/virgl_render_server").path, contents: Data(),
+                      attributes: [.posixPermissions: 0o755])
+        defer { try? fm.removeItem(at: engine) }
+
+        var config = VMConfig(name: "3D", guestOS: .windows11, cpuCount: 4, memoryMB: 8192, diskSizeGB: 64)
+        config.graphics = .directX
+        var gl = command(config, engine: engine)
+        gl.toolchain.gpuHasRefreshRate = true
+        gl.refreshRate = 120
+        XCTAssertEqual(gl.guestRefreshRate, 120)
+        XCTAssertTrue(gl.arguments.contains("virtio-ramfb-gl,hostmem=8192M,blob=true,neptune=true,refresh_rate=120000"))
+
+        // Unbrauchbare Angaben und Engines ohne die Option: QEMU behält seinen Standard.
+        gl.refreshRate = 0
+        XCTAssertNil(gl.guestRefreshRate)
+        XCTAssertTrue(gl.arguments.contains("virtio-ramfb-gl,hostmem=8192M,blob=true,neptune=true"))
+        gl.refreshRate = 60
+        gl.toolchain.gpuHasRefreshRate = false
+        XCTAssertFalse(gl.arguments.contains { $0.contains("refresh_rate") })
+
+        // Ohne DirectX bleibt alles wie bisher.
+        config.graphics = .virtio
+        var plain = command(config, engine: engine)
+        plain.toolchain.gpuHasRefreshRate = true
+        plain.refreshRate = 60
+        XCTAssertNil(plain.guestRefreshRate)
+        XCTAssertFalse(plain.arguments.contains { $0.contains("refresh_rate") })
+    }
+
+    func testDirectXSetupUpdatesARunningTritonOnlyOncePerDisc() {
+        let script = GuestTools.directXSetupScript
+        XCTAssertTrue(script.contains("Get-InfVersion"))
+        XCTAssertTrue(script.contains("$offered -gt $installed"))
+        XCTAssertTrue(script.contains("Set-Content -Path $checkedFile"))
+        // Die schnelle Prüfung kommt vor dem Protokoll: sonst wächst es bei jedem Start.
+        let quickExit = script.range(of: "-eq \"$offered\")) { exit 0 }")
+        let transcript = script.range(of: "Start-Transcript")
+        XCTAssertNotNil(quickExit)
+        XCTAssertNotNil(transcript)
+        if let quickExit, let transcript { XCTAssertLessThan(quickExit.lowerBound, transcript.lowerBound) }
+        XCTAssertGreaterThanOrEqual(GuestTools.version, GuestTools.firstDiscWithDriverUpdate)
+    }
+
     func testCDBootIsConfirmedUntilWindowsLoadsFromTheISO() {
         var confirmation = CDBootConfirmation()
         XCTAssertEqual(confirmation.next(read: 0, running: true, elapsed: 0.5), .press)

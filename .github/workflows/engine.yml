@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
 
 env:
-  UTM_REF: v5.0.8
+  UTM_REF: v5.0.9-2
   SOCKET_VMNET_REF: v1.2.2
 
 permissions:
@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: utm/sysroot-macOS-arm64
-          key: engine-sysroot-${{ env.UTM_REF }}-ohne-vulkan-${{ hashFiles('engine/*.patch', '.github/workflows/engine.yml') }}
+          key: engine-sysroot-${{ env.UTM_REF }}-ohne-vulkan-${{ hashFiles('engine/*.patch', 'engine/apply-patch.sh', '.github/workflows/engine.yml') }}
 
       - name: Werkzeuge
         run: |
@@ -74,8 +74,9 @@ jobs:
           grep -q 'von Moonvisor übersprungen' scripts/build_dependencies.sh
           # Eigene Patches nach denen von UTM anwenden: engine/qemu-*.patch gehört zu QEMU.
           cat ../engine/qemu-*.patch > patches/qemu-10.0.12-utm.moonvisor.patch
-          perl -0pi -e 's|(        patch -d "\$DIR" -p1 < "\$PATCH"\n    fi\n)|$1    if [ -f "\$PATCHES_DIR/\$\{NAME\}.moonvisor.patch" ]; then\n        echo "Moonvisor-Patch für \$\{NAME\}"\n        patch -d "\$DIR" -p1 < "\$PATCHES_DIR/\$\{NAME\}.moonvisor.patch"\n    fi\n|' scripts/build_dependencies.sh
-          grep -q 'moonvisor.patch' scripts/build_dependencies.sh
+          cp ../engine/apply-patch.sh patches/moonvisor-apply-patch.sh
+          perl -0pi -e 's|(        patch -d "\$DIR" -p1 < "\$PATCH"\n    fi\n)|$1    if [ -f "\$PATCHES_DIR/\$\{NAME\}.moonvisor.patch" ]; then\n        echo "Moonvisor-Patch für \$\{NAME\}"\n        bash "\$PATCHES_DIR/moonvisor-apply-patch.sh" "\$DIR" "\$PATCHES_DIR/\$\{NAME\}.moonvisor.patch"\n    fi\n|' scripts/build_dependencies.sh
+          grep -q 'moonvisor-apply-patch.sh' scripts/build_dependencies.sh
           # virglrenderer kommt per git clone: den Moonvisor-Patch nach dem Checkout anwenden (bereits angewendet: überspringen).
           cp ../engine/virglrenderer.patch patches/virglrenderer.moonvisor.patch
           perl -0pi -e 's|(    retry git -C "\$DIR" checkout "\$COMMIT"\n)|$1    if [ -f "\$PATCHES_DIR/\$\{NAME%.git\}.moonvisor.patch" ]; then\n        echo "Moonvisor-Patch für \$NAME"\n        git -C "\$DIR" apply --reverse --check "\$PATCHES_DIR/\$\{NAME%.git\}.moonvisor.patch" 2>/dev/null \|\| git -C "\$DIR" apply "\$PATCHES_DIR/\$\{NAME%.git\}.moonvisor.patch"\n    fi\n|' scripts/build_dependencies.sh
@@ -115,6 +116,14 @@ jobs:
             grep -q "\"$device\"" devices.txt || { echo "Gerät $device fehlt"; exit 1; }
           done
           "$E/bin/qemu-system-aarch64" -audiodev help | grep -q coreaudio
+          # Bildwiederholrate des Macs für den Gast (UTM 5.0.9). Die App fragt das selbst ab, hier nur zur Info.
+          for device in virtio-ramfb-gl virtio-gpu-gl-pci; do
+            if "$E/bin/qemu-system-aarch64" -device "$device,help" | grep -q 'refresh_rate='; then
+              echo "$device kennt refresh_rate"
+            else
+              echo "::warning::$device kennt refresh_rate nicht"
+            fi
+          done
           # Kurzer Start ohne Hardware-Beschleunigung: Firmware und Datenverzeichnis werden gefunden.
           "$E/bin/qemu-img" create -f qcow2 vars.qcow2 64M
           "$E/bin/qemu-system-aarch64" -L "$E/share/qemu" -machine virt -accel tcg -cpu max -m 512 \
